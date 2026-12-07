@@ -1,0 +1,161 @@
+#!/bin/bash
+# Sincroniza os jogos instalados na Steam com o menu de aplicativos (GNOME, KDE e qualquer menu freedesktop).
+#   steam-menu-sync            sincroniza uma vez
+#   steam-menu-sync --install  cria e ativa as units do systemd (path + timer)
+set -eu
+
+STEAM=${STEAM:-$HOME/.local/share/Steam}
+APPS=${APPS:-$HOME/.local/share/applications}
+ICONS=${ICONS:-$HOME/.local/share/icons/hicolor}
+CACHE=${CACHE:-$HOME/.local/share/icons/steam-menu-sync}
+NORM=${NORM:-$HOME/.local/share/icons/WhiteSur-Normalized}   # tema de ícones normalizados (wsn-icons)
+SKIP='^(Proton|Steam Linux Runtime|Steamworks|Steam Controller)'   # ferramentas, não jogos
+EXEC='steam steam://rungameid/'
+WSN=${WSN:-$HOME/.local/share/wsn-icons/wsn-icons.py}   # opcional: normaliza os ícones
+LOCK=${XDG_RUNTIME_DIR:-/tmp}/wsn-icons.lock
+
+# pastas steamapps de todas as bibliotecas (lê o libraryfolders.vdf)
+libs() {
+  echo "$STEAM/steamapps"
+  sed -n 's/^[[:space:]]*"path"[[:space:]]*"\(.*\)"/\1\/steamapps/p' "$STEAM/steamapps/libraryfolders.vdf" |
+    grep -vxF "$STEAM/steamapps" || true
+}
+
+if [ "${1:-}" = --install ]; then
+  U=$HOME/.config/systemd/user; mkdir -p "$U"
+  S=$(readlink -f "$0")
+  cat > "$U/steam-menu-sync.service" <<EOF
+[Unit]
+Description=Sincroniza jogos da Steam com o menu
+StartLimitIntervalSec=0
+[Service]
+Type=oneshot
+ExecStart=$S
+EOF
+  { echo "[Unit]"; echo "Description=Observa instalações/remoções na Steam"
+    echo "[Path]"; echo "TriggerLimitIntervalSec=0"
+    libs | while read -r d; do echo "PathChanged=$d"; done
+    # atalhos não-Steam (shortcuts.vdf) e seus ícones (grid/)
+    for d in "$STEAM"/userdata/*/config; do [ -d "$d" ] && echo "PathChanged=$d" && echo "PathChanged=$d/grid"; done
+    echo "[Install]"; echo "WantedBy=default.target"; } > "$U/steam-menu-sync.path"
+  # backstop: pega ícones atualizados e bibliotecas novas
+  cat > "$U/steam-menu-sync.timer" <<EOF
+[Unit]
+Description=Sincroniza jogos da Steam periodicamente
+[Timer]
+OnStartupSec=30s
+OnUnitActiveSec=10min
+Unit=steam-menu-sync.service
+[Install]
+WantedBy=timers.target
+EOF
+  systemctl --user daemon-reload
+  systemctl --user enable --now steam-menu-sync.path steam-menu-sync.timer
+  exit
+fi
+
+mkdir -p "$APPS"
+want=" "
+# assinatura (nomes + conteúdo) dos atalhos de jogos, para saber no fim se algo mudou
+snap() { tail -n +1 "$APPS"/steam-*.desktop 2>/dev/null | md5sum; }
+before=$(snap)
+
+# emit <arquivo> <nome> <id do rungameid> <icone>: grava só se mudou
+emit() {
+  want+="$1 "
+  # normalização: se o wsn-icons já gerou o ícone deste atalho (tema WhiteSur-Normalized), usa o nome dele
+  local ic=$4 n=wsn-${1%.desktop}
+  # normaliza ANTES de publicar: o GNOME guarda o primeiro ícone que vê para cada atalho
+  if [[ $ic == /* ]] && [ ! -e "$NORM/256x256/apps/$n.png" ] && [ -x "$WSN" ]; then
+    flock "$LOCK" "$WSN" --render "$n" "$ic" >/dev/null || true
+  fi
+  [ -e "$NORM/256x256/apps/$n.png" ] && ic=$n
+  printf '[Desktop Entry]\nType=Application\nName=%s\nComment=Play this game on Steam\nExec=%s%s\nIcon=%s\nTerminal=false\nCategories=Game;\n' \
+    "$2" "$EXEC" "$3" "$ic" > "$APPS/.$1.tmp"
+  if cmp -s "$APPS/.$1.tmp" "$APPS/$1" 2>/dev/null; then rm "$APPS/.$1.tmp"; else mv "$APPS/.$1.tmp" "$APPS/$1"; fi
+}
+
+# lê shortcuts.vdf (binário) e imprime: appid<TAB>nome<TAB>icone
+PYVDF='
+import sys, os, struct
+def rd(b, i):
+    d = {}
+    while True:
+        t = b[i]; i += 1
+        if t == 8: return d, i
+        j = b.index(b"\0", i); k = b[i:j].decode("utf8", "replace").lower(); i = j + 1
+        if t == 0: d[k], i = rd(b, i)
+        elif t == 1:
+            j = b.index(b"\0", i); d[k] = b[i:j].decode("utf8", "replace"); i = j + 1
+        elif t == 2: d[k] = struct.unpack_from("<I", b, i)[0]; i += 4
+        else: raise ValueError(t)
+for f in sys.argv[1:]:
+    if not os.path.exists(f): continue
+    top, _ = rd(open(f, "rb").read(), 0)
+    for e in top.get("shortcuts", {}).values():
+        if e.get("appid") and e.get("appname") and not e.get("ishidden"):
+            print(e["appid"], e["appname"].replace("\t", " "), e.get("icon", ""), sep="\t")
+'
+while read -r lib; do
+  for m in "$lib"/appmanifest_*.acf; do
+    [ -e "$m" ] || continue
+    id=$(sed -n 's/^[[:space:]]*"appid"[[:space:]]*"\([0-9]*\)".*/\1/p' "$m" | head -1)
+    name=$(sed -n 's/^[[:space:]]*"name"[[:space:]]*"\(.*\)"/\1/p' "$m" | head -1)
+    [ -n "$id" ] && [ -n "$name" ] || continue
+    [[ $name =~ $SKIP ]] && continue
+
+    # ícone do cache da Steam (jpg com nome de 40 hex)
+    art=
+    for j in "$STEAM/appcache/librarycache/$id/"*.jpg; do
+      [[ $(basename "$j") =~ ^[0-9a-f]{40}\.jpg$ ]] && { art=$j; break; }
+    done
+
+    # prioridade: arte do SGDBoop; senão o ícone da Steam (maior tamanho); senão o do cache
+    # o SGDBoop grava por cima do arquivo do cache; o oficial é JPEG, então outro formato = arte custom
+    # shortcut: arte custom em JPEG não é detectada; se acontecer, comparar com o hash do nome
+    src=$art
+    if [ -z "$art" ] || [ "$(head -c2 "$art" | od -An -tx1 | tr -d ' ')" = ffd8 ]; then
+      big=$(printf '%s\n' "$ICONS"/*/apps/steam_icon_$id.png | sort -V | tail -1)
+      [ -f "$big" ] && src=$big
+    fi
+
+    f=steam-$id.desktop
+    [ -n "$src" ] && f=steam-$id-$(md5sum < "$src" | cut -c1-8).desktop   # hash no id: ícone novo é refeito
+    icon=${src:-steam}
+
+    emit "$f" "$name" "$id" "$icon"
+  done
+done < <(libs)
+
+# jogos "não Steam" adicionados à biblioteca (shortcuts.vdf, binário)
+while IFS=$'\t' read -r id name icon; do
+  if [ -f "$icon" ]; then
+    # o GNOME reaproveita o ícone de um app com o mesmo id (nome do .desktop): põe o hash do ícone no nome do cache e do .desktop
+    # shortcut: se a imagem mudar, o id muda e um atalho fixado no dock se solta; trocar ícone é raro
+    h=$(md5sum < "$icon" | cut -c1-8); new=$CACHE/$id-$h.png
+    [ -e "$new" ] || { mkdir -p "$CACHE"; cp "$icon" "$new"; }
+    find "$CACHE" -name "$id-*.png" ! -name "$id-$h.png" -delete
+    icon=$new
+  else icon=steam; h=none; fi
+  # o id do rungameid de atalho é (appid << 32) | 0x02000000
+  emit steam-shortcut-$id-${h:-none}.desktop "$name" "$(printf %u $(( (id << 32) | 0x02000000 )))" "$icon"
+done < <(python3 -I -c "$PYVDF" "$STEAM"/userdata/*/config/shortcuts.vdf)
+
+# apaga cópias de ícone de atalhos que não existem mais
+for i in "$CACHE"/*.png; do
+  [ -e "$i" ] || continue
+  b=$(basename "$i"); [[ $want == *" steam-shortcut-${b%%-*}-"* ]] || rm "$i"
+done
+
+# remove atalhos de Steam que não correspondem a jogo instalado (inclui os criados pela própria Steam)
+for f in "$APPS"/*.desktop; do
+  [ -e "$f" ] || continue
+  grep -q "^Exec=$EXEC" "$f" || continue
+  [[ $want == *" $(basename "$f") "* ]] || rm "$f"
+done
+
+# normalização dos ícones (squircle/adaptive no padrão WhiteSur): gera os que faltam e troca o Icon= dos atalhos
+[ -x "$WSN" ] && flock "$LOCK" "$WSN" >/dev/null || true
+
+# o Vicinae (v0.31) perde atalhos regravados enquanto roda; reiniciá-lo reindexa. Só quando algo mudou.
+[ "$(snap)" = "$before" ] || systemctl --user try-restart vicinae.service || true
